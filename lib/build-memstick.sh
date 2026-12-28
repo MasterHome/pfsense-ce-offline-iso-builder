@@ -2,17 +2,25 @@
 #
 # Builds a USB (memstick) image from an offline ISO.
 #
-#   build-memstick.sh <offline.iso> <output.img>
+#   build-memstick.sh <offline.iso> <output.img> [console]
 #
 # Creating a UFS file system needs the FreeBSD toolchain, so the work is done
 # in a temporary QEMU machine booted from the ISO itself: it copies its own
 # root onto the new disk, writes the boot code and stops.
+#
+# The console mode tells the installer screens how to be answered:
+#   vga    (default) prompts go to the video console; the emulated keyboard
+#          (QEMU monitor sendkey) reaches them.
+#   serial the ISO boots on comconsole; the emulated keyboard cannot reach
+#          it, so a chardev socket is used instead and lib/ser-drive.py
+#          answers the prompts over the serial line.
 #
 set -euo pipefail
 
 LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISO="${1:?offline ISO}"
 OUT="${2:?output image}"
+CONSOLE="${3:-vga}"
 
 case "$(uname -s)" in
 Darwin|FreeBSD) fsize() { stat -L -f%z "$1"; }; cpus() { sysctl -n hw.ncpu; } ;;
@@ -55,12 +63,14 @@ qemu_path() { printf '%s' "${1//,/,,}"; }
 PORT="${HTTP_PORT:-$("$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}"
 MON="$(mktemp -u "${TMPDIR:-/tmp}/pfmk-mon.XXXXXX")"
 SER="$(mktemp -u "${TMPDIR:-/tmp}/pfmk-ser.XXXXXX")"
+SER_SOCK="$(mktemp -u "${TMPDIR:-/tmp}/pfmk-ser.XXXXXX")"
 HTTPDIR="$(mktemp -d)"
 cp "$LIB/mk-memstick.sh" "$HTTPDIR/"
 cleanup() {
 	if [ -n "${QPID:-}" ];  then kill "$QPID"  2>/dev/null || true; fi
 	if [ -n "${HTPID:-}" ]; then kill "$HTPID" 2>/dev/null || true; fi
-	rm -rf "$HTTPDIR"; rm -f "$MON" "$SER"
+	if [ -n "${DRVPID:-}" ]; then kill "$DRVPID" 2>/dev/null || true; fi
+	rm -rf "$HTTPDIR"; rm -f "$MON" "$SER" "$SER_SOCK"
 }
 trap cleanup EXIT
 
@@ -84,6 +94,16 @@ elif [ -w /dev/kvm ]; then
 	ACCEL=(-accel kvm)
 fi
 
+# Serial console: a chardev socket is bidirectional - the driver sees all
+# console output and its writes become console input.  The VGA console is
+# log-only; input there goes through the emulated keyboard instead.
+if [ "$CONSOLE" = "serial" ]; then
+	SERDEV=(-chardev "socket,id=serc,path=$(qemu_path "$SER_SOCK"),server=on,wait=off"
+	        -serial chardev:serc)
+else
+	SERDEV=(-serial "file:$SER")
+fi
+
 # On bash 3.2 an empty array expansion fails under "set -u", hence the guard.
 "$QEMU" -machine q35 -m 2560 -smp "$(cpus)" ${ACCEL[@]+"${ACCEL[@]}"} \
 	-drive "file=$(qemu_path "$OUT"),if=virtio,format=raw,cache=unsafe" \
@@ -91,7 +111,7 @@ fi
 	-netdev user,id=n0 -device e1000,netdev=n0 \
 	-display none -vnc none \
 	-monitor "unix:$MON,server,nowait" \
-	-serial "file:$SER" -no-reboot >/dev/null 2>&1 &
+	${SERDEV[@]+"${SERDEV[@]}"} -no-reboot >/dev/null 2>&1 &
 QPID=$!
 
 key() { QEMU_MON="$MON" "$PY" "$LIB/vmshot.py" keys "$@" >/dev/null 2>&1 || true; }
@@ -99,25 +119,43 @@ run() { QEMU_MON="$MON" "$PY" "$LIB/vmshot.py" run  "$1" >/dev/null 2>&1 || true
 
 echo "== booting the installer (a few minutes)"
 for _ in $(seq 1 60); do
-	if [ -S "$MON" ]; then break; fi
+	if [ "$CONSOLE" = "serial" ]; then
+		[ -S "$SER_SOCK" ] && break
+	else
+		[ -S "$MON" ] && break
+	fi
 	sleep 2
 done
-sleep 90
 
-# License screen -> Welcome -> Rescue Shell
-key ret;  sleep 8
-key down; sleep 2
-key ret;  sleep 10
+if [ "$CONSOLE" = "serial" ]; then
+	# The driver logs the console into $SER, answers the installer prompts
+	# (terminal type, copyright, Welcome menu) and runs the build script.
+	echo "== driving the serial console"
+	"$PY" "$LIB/ser-drive.py" "$SER_SOCK" "$SER" "$PORT" &
+	DRVPID=$!
+else
+	sleep 90
 
-echo "== transferring the build script"
-run 'dhclient $(ifconfig -l | awk "{print \$1}") >/dev/null 2>&1; fetch -q -o /tmp/mk.sh http://10.0.2.2:'"$PORT"'/mk-memstick.sh'
-sleep 10
+	# License screen -> Welcome -> Rescue Shell
+	key ret;  sleep 8
+	key down; sleep 2
+	key ret;  sleep 10
 
-echo "== copying (this can take 10-20 minutes)"
-run 'sh /tmp/mk.sh vtbd0 > /dev/cuau0 2>&1; echo "===MK-EXIT=$?===" > /dev/cuau0'
+	echo "== transferring the build script"
+	run 'dhclient $(ifconfig -l | awk "{print \$1}") >/dev/null 2>&1; fetch -q -o /tmp/mk.sh http://10.0.2.2:'"$PORT"'/mk-memstick.sh'
+	sleep 10
+	key ret;  sleep 10
 
-for _ in $(seq 1 360); do
+	echo "== copying (this can take 10-20 minutes)"
+	run 'sh /tmp/mk.sh vtbd0 > /dev/cuau0 2>&1; echo "===MK-EXIT=$?===" > /dev/cuau0'
+fi
+
+# Wait for the copy to finish.  Without hardware acceleration (no KVM/HVF)
+# the guest runs under pure emulation and needs much more time, hence the
+# generous 2-hour ceiling.
+for _ in $(seq 1 720); do
 	if grep -q "MK-EXIT" "$SER" 2>/dev/null; then break; fi
+	if [ "$CONSOLE" = "serial" ] && ! kill -0 "${DRVPID:-}" 2>/dev/null; then break; fi
 	sleep 10
 done
 
@@ -125,7 +163,11 @@ if grep -q "MK-EXIT=0" "$SER" 2>/dev/null; then
 	grep -A3 'usage:' "$SER" | tail -2 | head -1 || true
 	echo "   -> $(basename "$OUT") ($(human "$(fsize "$OUT")"))"
 else
+	# Keep the console log for debugging; cleanup() would delete it.
+	LOGKEEP="${OUT}.console.log"
+	mv "$SER" "$LOGKEEP" 2>/dev/null || true
 	echo "!! could not build the memstick image; last lines:" >&2
-	tail -15 "$SER" >&2 || true
+	tail -15 "$LOGKEEP" 2>/dev/null || tail -15 "$SER" >&2 || true
+	echo "   console log saved to: $LOGKEEP" >&2
 	exit 1
 fi
