@@ -717,7 +717,7 @@ EOF
 
 		if [ "$WANT_MEMSTICK" = 1 ]; then
 			IMG_OUT="$OUTDIR/pfSense-CE-offline-memstick${SUFFIX}-${VER}-amd64.img"
-			if bash "$LIB/build-memstick.sh" "$ISO_OUT" "$IMG_OUT"; then
+			if bash "$LIB/build-memstick.sh" "$ISO_OUT" "$IMG_OUT" "$CONSOLE"; then
 				BUILT+=("$IMG_OUT")
 			else
 				warn "could not build the memstick image; the ISO is ready"
