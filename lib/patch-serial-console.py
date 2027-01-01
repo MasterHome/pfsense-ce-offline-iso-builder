@@ -103,32 +103,43 @@ PATCHES = {
             '\telif [ "${_type}" = "serial-only" ] || [ "${_type}" = "serial" ]; then\n',
             "boot.config -h for serial",
         ),
-        (
-            # Create loader.conf.local to ensure serial console settings persist
-            # even after runtime setup_loader_settings() rewrites loader.conf.
-            '\t# Force the serial console in pfSense.\n'
-            '\t/usr/bin/touch "${_destdir}/cf/conf/enableserial_force"\n'
-            '\n'
-            '\t/usr/local/bin/xml ed -L -P -d "pfSense/system/serialspeed" \\\n',
-            '\t# Force the serial console in pfSense.\n'
-            '\t/usr/bin/touch "${_destdir}/cf/conf/enableserial_force"\n'
-            '\n'
-            '\t# Create loader.conf.local to ensure serial console settings persist\n'
-            '\t# (this file is NOT overwritten by runtime setup_loader_settings()).\n'
-            '\t_loaderconf_local="${_destdir}/boot/loader.conf.local"\n'
-            '\t/bin/cat << EOF > "${_loaderconf_local}"\n'
-            'boot_multicons="YES"\n'
-            'boot_serial="YES"\n'
-            'console="comconsole,vidconsole"\n'
-            'comconsole_speed="115200"\n'
-            'hint.uart.0.flags="0x10"\n'
-            'EOF\n'
-            '\n'
-            '\t/usr/local/bin/xml ed -L -P -d "pfSense/system/serialspeed" \\\n',
-            "loader.conf.local for persistence",
-        ),
     ],
 }
+
+
+def patch_loader_conf_local(content):
+    """Add loader.conf.local creation after enableserial_force touch.
+    
+    This is done separately because the anchor text may vary between versions.
+    """
+    # Find the line with enableserial_force and insert after it
+    lines = content.split('\n')
+    result = []
+    inserted = False
+    
+    for i, line in enumerate(lines):
+        result.append(line)
+        
+        # After the touch enableserial_force line, insert our patch
+        if not inserted and 'touch "${_destdir}/cf/conf/enableserial_force"' in line:
+            result.append('\n')
+            result.append('\t# Create loader.conf.local to ensure serial console settings persist')
+            result.append('\t# (this file is NOT overwritten by runtime setup_loader_settings()).')
+            result.append('\t_loaderconf_local="${_destdir}/boot/loader.conf.local"')
+            result.append('\t/bin/cat << EOF > "${_loaderconf_local}"')
+            result.append('boot_multicons="YES"')
+            result.append('boot_serial="YES"')
+            result.append('console="comconsole,vidconsole"')
+            result.append('comconsole_speed="115200"')
+            result.append('hint.uart.0.flags="0x10"')
+            result.append('EOF')
+            inserted = True
+    
+    if not inserted:
+        print("warning: enableserial_force line not found, loader.conf.local patch skipped", file=sys.stderr)
+        return content
+    
+    return '\n'.join(result)
 
 
 def main():
@@ -143,6 +154,11 @@ def main():
             print(f"anchor not found: {name}", file=sys.stderr)
             return 1
         s = s.replace(old, new, 1)
+    
+    # For post-install, also apply the loader.conf.local patch (flexible anchor)
+    if mode == "post-install":
+        s = patch_loader_conf_local(s)
+    
     open(dst, "w").write(s)
     return 0
 
