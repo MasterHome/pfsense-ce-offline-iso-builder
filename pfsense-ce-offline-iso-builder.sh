@@ -685,6 +685,26 @@ EOF
 			printf -- '-S115200 -h' > "$OV/boot.config"
 			MAPS+=(-map "$OV/boot/loader.conf" /boot/loader.conf
 			       -map "$OV/boot.config" /boot.config)
+
+			# The stock installer only configures the INSTALLED system
+			# for a serial console when "Console Serial" is enabled in
+			# its advanced options.  On a serial-only device that is
+			# easy to miss and the console then stays silent after the
+			# installation completes.  Default an empty SERIAL_CONSOLE
+			# to "serial" in both backends so the target always gets a
+			# serial console (see lib/patch-serial-console.py).
+			"$PY" "$LIB/patch-serial-console.py" install \
+				"$OV/$INST/backend/pfSense-install" \
+				"$OV/$INST/backend/pfSense-install" \
+				|| die "patching pfSense-install for serial console failed"
+			"$PY" "$LIB/patch-serial-console.py" post-install \
+				"$SRCX/$INST/backend/pfSense-post-install" \
+				"$OV/$INST/backend/pfSense-post-install" \
+				|| die "patching pfSense-post-install for serial console failed"
+			chmod 755 "$OV/$INST/backend/pfSense-install" \
+				  "$OV/$INST/backend/pfSense-post-install"
+			MAPS+=(-map "$OV/$INST/backend/pfSense-post-install" \
+				"/$INST/backend/pfSense-post-install")
 			SUFFIX="-serial"
 		fi
 
